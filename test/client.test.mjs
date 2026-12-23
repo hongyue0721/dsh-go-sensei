@@ -861,8 +861,8 @@ test('路由: webServer 缺席时不注册也不抛错', () => {
   const ctx = makeRouteCtx({ withWebServer: false })
   assert.doesNotThrow(() => apply(ctx, Config(NO_ENGINE_CFG)))
   assert.equal(ctx.routes.length, 0, '无 webServer 时不应注册路由')
-  // 无引擎（engineDir 指到不存在的目录）：6 个复盘工具（含 go_draw_diagram）+ 始终注册的 go_engine_info
-  assert.equal(ctx.registered.size, 7, '工具仍应照常注册')
+  assert.equal(ctx.registered.size, 8, '无引擎和 Web 面板时其余工具仍应注册')
+  assert.ok(ctx.registered.has('go_knowledge'), '本地棋理检索不依赖 Web 面板')
 })
 
 test('路由: 插件卸载时释放全部 webServer 路由（0.1.6 运行时卸载）', () => {

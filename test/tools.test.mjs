@@ -197,11 +197,12 @@ after(() => {
   rmSync(WORKSPACE, { recursive: true, force: true })
 })
 
-test('apply: 无引擎时注册 7 个工具（含 go_engine_info）+ 2 个提示词段', () => {
+test('apply: 无引擎时注册 8 个工具（含 go_knowledge 和 go_engine_info）+ 2 个提示词段', () => {
   assert.deepEqual([...ctx.registered.keys()].sort(), [
     'go_draw_diagram',
     'go_engine_info',
     'go_export_report',
+    'go_knowledge',
     'go_parse_sgf',
     'go_position_context',
     'go_review_moves',
@@ -1130,4 +1131,40 @@ test('开局点选支持摆子题目；PL 决定行棋方，非法点有理由',
   assert.deepEqual(result.before, [])
   assert.match(tool.output.render({}, result)[0].text, /初始局面/)
   await assert.rejects(() => call(tool, WORKSPACE, { path, mode: 'replace', moveNumber: 0 }), /不存在/)
+})
+
+test('白 22 讲解按实战与试下引用棋理，纯查谱和续下不混入上一次判据', async () => {
+  const tool = ctx.registered.get('go_position_context')
+  const args = { path: 'real.sgf', moveNumber: 22, point: 'F16', window: 2 }
+  const plain = await callJson(tool, WORKSPACE, args)
+  assert.ok(!Object.hasOwn(plain, 'knowledge'))
+  const r = await callJson(tool, WORKSPACE, { ...args, explain: true })
+  assert.equal(r.cached, true)
+  assert.deepEqual(r.facts, plain.facts)
+  assert.deepEqual(r.knowledge.map(h => h.id), ['VA-010', 'VI-011'])
+  assert.match(r.knowledge[0].observation, /F16.*1 气增至 3 气/)
+  assert.match(r.knowledge[1].observation, /A17 提掉 2 子/)
+  assert.match(tool.output.render(args, r)[0].text, /棋块安全.*围棋正招与俗手.*33 页/)
+  const next = await callJson(tool, WORKSPACE, { ...args, explain: true, mode: 'next', point: 'A17' })
+  assert.equal(next.facts.probe.reason, 'occupied')
+  assert.ok(next.knowledge.every(h => !/实战|指定点/.test(h.observation)))
+  // A17 的提子也给旁边的棋串腾出了 B16 这口气。不能拿 A17 自己的四气去比。
+  const after = await callJson(tool, WORKSPACE, { ...args, mode: 'next', point: 'E16' })
+  assert.deepEqual(after.facts.probe.group.libertyPoints.sort(), ['B16', 'F16'])
+  assert.deepEqual(r.facts.probe.group.libertyPoints.sort(), ['F15', 'F17', 'G16'])
+  assert.equal(after.facts.recommended.label, 'F16')
+  assert.deepEqual(after.facts.recommended.adjacentOpponentsAfter.find(g => g.stones.includes('E16')).libertyPoints, ['B16'])
+  assert.equal(after.after[0].label, 'F15')
+  assert.ok(!Object.hasOwn(await callJson(tool, WORKSPACE, args), 'knowledge'))
+})
+
+test('go_knowledge 脱离自动安装、引擎和用户棋谱运行，渲染出处和未命中提示', async () => {
+  const host = makeCtx(WORKSPACE)
+  apply(host, Config({ ...CFG, autoInstallSkill: false }))
+  const tool = host.registered.get('go_knowledge')
+  for (const [query, pattern] of [['空三角', /愚形三角.*204 页/], ['SG-014', /仅供阅读/], ['乱问xyz', /未找到/]]) {
+    const value = await callJson(tool, WORKSPACE, { query })
+    assert.match(tool.output.render({}, value)[0].text, pattern)
+  }
+  assert.equal(host.writes.length, 0)
 })

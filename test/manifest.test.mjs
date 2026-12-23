@@ -59,7 +59,7 @@ test('清单: exports/files 覆盖运行时要用的每一个产物', () => {
   assert.equal(pkg.main, './index.mjs'.replace('./', ''))
   assert.ok(existsSync(join(root, pkg.main)))
   // files 是发布白名单：宿主 half / 客户端 half / 源码 / patch 缺一不可
-  for (const need of ['index.mjs', 'client.js', 'src/', 'cordis.patch.yml']) {
+  for (const need of ['index.mjs', 'client.js', 'src/', 'skills/', 'knowledge/', 'cordis.patch.yml']) {
     assert.ok(pkg.files.includes(need), `files 里缺少 ${need}（发布后会缺文件）`)
   }
 })

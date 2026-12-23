@@ -18,6 +18,7 @@ import {
   territoryOfMove,
   MAX_SGF_CHARS,
 } from './sgf.js'
+import { lookupKnowledge, positionKnowledge, knowledgeText } from './knowledge.js'
 import { positionFacts, pointLabel as coordLabelOf } from './board.js'
 import { reviewGame, moveStats, problemLabel, aiCandidatesAtMove, inferLevel, RANKS } from './review.js'
 import { ReviewCache, gameFingerprint } from './cache.js'
@@ -495,6 +496,50 @@ function factsText(facts) {
   return lines
 }
 
+function goKnowledge() {
+  return {
+    name: 'go_knowledge',
+    description: '按短棋语或编号查本地判据、出处和书例。默认查棋理，kind=example 查书例。书例坐标与当前棋局无关。无命中时只讲可核实事实。',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: '单个关键词（如空三角、打吃）或资料编号（如 VE-003、SG-004）' },
+        kind: { type: 'string', enum: ['principle', 'example'] },
+        limit: { type: 'integer', description: '1 到 5 条，默认 3 条' },
+        includeSgf: { type: 'boolean', description: '仅按 SG 编号查单个书例时可取已验证的 SGF' },
+      },
+      required: ['query'],
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          kind: { type: 'string' },
+          hits: { type: 'array', items: { type: 'object' } },
+        },
+        required: ['kind', 'hits'],
+      },
+      render: (args, { kind, hits }) => {
+        if (!hits.length) return textBlock(['未找到相关资料。可换个棋语查询，不强套判据或虚构出处。'])
+        const note = kind === 'example' ? '独立书例。不要把书例坐标移到实战。' : '以下为参考释义，适用性需核对局面。'
+        return textBlock([note, ...hits.map(knowledgeText)])
+      },
+    },
+    execute: lookupKnowledge,
+  }
+}
+
+// 讲解只读取已算好的局面。缓存里始终保存纯棋局数据，避免同一手重复补算。
+function withExplanation(value, explain) {
+  if (explain !== true) return value
+  try {
+    return { ...value, knowledge: positionKnowledge(value.facts) }
+  } catch {
+    return { ...value, knowledgeNote: '棋理资料不可用，本次仅返回局面和已有分析。' }
+  }
+}
+
 function goPositionContext(ctx, cfg, cache, policy) {
   return {
     name: 'go_position_context',
@@ -506,6 +551,7 @@ function goPositionContext(ctx, cfg, cache, policy) {
         path: { type: 'string', description: 'SGF 文件路径（绝对路径，或相对当前会话工作区）' },
         moveNumber: { type: 'integer', description: '指定第 N 手；next 允许 0 表示初始局面' },
         mode: { type: 'string', enum: ['replace', 'next'], description: '改下本手用 replace，之后续下用 next' },
+        explain: { type: 'boolean', description: '讲棋用 true，按棋串、气和提子事实带回至多三条判据。纯查谱时省略' },
         point: { type: 'string', description: '可选，检查该点的已有棋串，或试下该点（如 Q16）' },
         window: { type: 'number', description: '前后各取多少手（默认 6，上限 20）' },
         level: { type: 'string', description: `讲解难度覆盖：${RANKS.join('/')}/auto` },
@@ -526,6 +572,8 @@ function goPositionContext(ctx, cfg, cache, policy) {
           after: { type: 'array', items: { type: 'object' } },
           candidatesAtMove: { type: 'object' },
           facts: { type: 'object' },
+          knowledge: { type: 'array', items: { type: 'object' } },
+          knowledgeNote: { type: 'string' },
           autoEngine: { type: 'object' },
           engineNote: { type: 'string' },
         },
@@ -539,6 +587,9 @@ function goPositionContext(ctx, cfg, cache, policy) {
           value.after.length > 0 ? `此后：${value.after.map((m) => `${m.number}(${m.label})`).join(' ')}` : '（已到末手）',
         ]
         lines.push(...factsText(value.facts))
+        if (value.knowledgeNote) lines.push(value.knowledgeNote)
+        if (value.knowledge?.length) lines.push('盘面观察与参考棋理（需结合变化判断）', ...value.knowledge.map(knowledgeText))
+        if (value.knowledge?.length === 0) lines.push('没有直接匹配的判据。可用 go_knowledge 按棋语查询。')
         const c = value.candidatesAtMove
         if (c?.winrateLoss !== undefined) lines.push(`实战胜率${c.winrateLoss < 0 ? '增加' : '损失'} ${Math.abs(c.winrateLoss)} 个百分点`)
         if (c?.scoreLoss !== undefined) lines.push(`实战目差${c.scoreLoss < 0 ? '增加' : '损失'} ${Math.abs(c.scoreLoss)} 目`)
@@ -565,7 +616,7 @@ function goPositionContext(ctx, cfg, cache, policy) {
         level, scope: JSON.stringify(['context', moveNumber, mode, point, windowSize, cfg.pvDepth, cfg.maxVisits]),
       })
       const cachedValue = cache.get(key)
-      if (cachedValue !== undefined) return { ...cachedValue, cached: true }
+      if (cachedValue !== undefined) return withExplanation({ ...cachedValue, cached: true }, args.explain)
 
       // 改下取落子前节点，续下取落子后节点；单手查询绝不经过全局排名。
       const readPv = () => aiCandidatesAtMove(game, baseMove + 1, { pvDepth: cfg.pvDepth, maxCandidates: 3 })
@@ -613,7 +664,7 @@ function goPositionContext(ctx, cfg, cache, policy) {
         ...(notes.length ? { engineNote: notes.join(' ') } : {}),
       }
       if (!autoEngine?.failed) cache.set(key, value)
-      return { ...value, cached: false }
+      return withExplanation({ ...value, cached: false }, args.explain)
     },
   }
 }
@@ -1391,7 +1442,7 @@ export function registerGoTools(ctx, cfg, cache = new ReviewCache(), opts = {}) 
   // 配图基地址（webServer 挂载时填充）：go_draw_diagram 执行时读取，缺失时如实报错。
   const diagram = opts.diagram
   // go_engine_info 始终注册：引擎不可用时它正是解释"为什么没有补算/怎么配"的地方。
-  const tools = [goParseSgf, goReviewMoves, goPositionContext, goDrawDiagram, goWriteReview, goExportReport, goEngineInfo]
+  const tools = [goParseSgf, goReviewMoves, goPositionContext, goKnowledge, goDrawDiagram, goWriteReview, goExportReport, goEngineInfo]
   // 引擎可用（配置指定，或随包自带的 engine/ 目录）才注册补算工具，与提示语一致。
   if (engine.available) tools.push(goEngineAnalyze)
   for (const factory of tools) {

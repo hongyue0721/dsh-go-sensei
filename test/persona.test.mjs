@@ -8,7 +8,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, rmSync, existsSync } from 'node:fs'
+import { mkdirSync, rmSync, existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { buildPersona, ensureSkillForPersona, apply, Config, DEFAULT_CONFIG } from '../index.mjs'
 import { SKILL_NAME } from '../src/skill-install.js'
@@ -44,12 +44,15 @@ test('人设：required=false 时同样不提技能', () => {
   assert.ok(!p.includes(SKILL_NAME))
 })
 
-test('人设：required=true 时注入第 8 条，并写明触发边界与五段结构', () => {
+test('人设：required=true 时注入第 8 条，并写明触发边界与资料来源', () => {
   const p = buildPersona(CFG, { required: true, name: SKILL_NAME })
   assert.ok(p.includes('讲棋前先加载技能'))
   assert.ok(p.includes(SKILL_NAME), '必须点名技能名，否则模型不知道加载哪个')
   assert.ok(p.includes('为什么不好'), '要写清哪类请求才要求加载')
   assert.ok(p.includes('不需要'), '要写清哪些情况不要求加载（纯查谱/数值/出图）')
+  assert.match(p, /go_knowledge/)
+  assert.match(p, /explain=true/)
+  assert.doesNotMatch(p, /判据与原文出处以该技能为准/)
   // 原来的 7 条一条都不能丢
   for (const n of ['1.', '2.', '3.', '4.', '5.', '6.', '7.']) assert.ok(p.includes(`\n${n} `), `缺第 ${n} 条`)
 })
@@ -78,7 +81,13 @@ test('默认（开）：加载期真的把随件装进 <DSH_HOME>/skills，并�
     const skill = ensureSkillForPersona(CFG, () => {})
     assert.equal(skill.required, true, '空环境下应装成并判定可用')
     assert.ok(existsSync(join(home, 'skills', SKILL_NAME, 'SKILL.md')), 'SKILL.md 必须落在技能根')
-    assert.ok(existsSync(join(home, 'skills', SKILL_NAME, 'BOUNDARIES.md')))
+    const dir = join(home, 'skills', SKILL_NAME)
+    assert.deepEqual(readdirSync(dir), ['SKILL.md'])
+    const guide = readFileSync(join(dir, 'SKILL.md'), 'utf8')
+    assert.ok(Buffer.byteLength(guide) < 4096)
+    assert.match(guide, /go_position_context.*explain=true/)
+    assert.match(guide, /go_knowledge/)
+    assert.doesNotMatch(guide, /ANCHORS|GLOSSARY|〔p\d+〕/)
     assert.ok(buildPersona(CFG, skill).includes(SKILL_NAME))
   })
 })
@@ -125,3 +134,18 @@ test('apply()：装成后挂出的人设段里带第 8 条，且顺序与名字�
 })
 
 process.on('exit', () => { try { rmSync(TMP, { recursive: true, force: true }) } catch { /* 忽略 */ } })
+
+test('升级只换流程文件，保留旧资料和用户修改的备份', () => {
+  const home = freshHome('upgrade')
+  withHome(home, () => {
+    const dir = join(home, 'skills', SKILL_NAME)
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'GLOSSARY.md'), '个人批注')
+    writeFileSync(join(dir, 'SKILL.md'), '旧流程')
+    assert.equal(ensureSkillForPersona(CFG).required, true)
+    assert.equal(readFileSync(join(dir, 'GLOSSARY.md'), 'utf8'), '个人批注')
+    const backup = readdirSync(dir).find(name => name.includes('SKILL.md.bak-'))
+    assert.equal(readFileSync(join(dir, backup), 'utf8'), '旧流程')
+    assert.match(readFileSync(join(dir, 'SKILL.md'), 'utf8'), /go_knowledge/)
+  })
+})
