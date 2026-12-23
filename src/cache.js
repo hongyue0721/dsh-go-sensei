@@ -19,7 +19,7 @@ export function gameFingerprint(game) {
     ...(setup.black ?? []).map((c) => `B${c}`),
     ...(setup.white ?? []).map((c) => `W${c}`),
   ].sort().join('')
-  const raw = [info.size, info.komi, info.handicap, info.rule ?? '', info.result ?? '', seq, stones].join('|')
+  const raw = [info.size, info.komi, info.handicap, info.rule ?? '', info.initialPlayer ?? '', info.result ?? '', seq, stones].join('|')
   return createHash('sha256').update(raw).digest('hex').slice(0, 16)
 }
 
@@ -37,6 +37,9 @@ export class ReviewCache {
   keyFor(game, { level = 'auto', winrateThreshold, scoreThreshold, scope = 'review' } = {}) {
     const raw = [
       gameFingerprint(game),
+      // 讲解缓存还依赖分析数据和实际来源文件。相同手顺的不同副本不能共用回答。
+      game._meta?.path ?? '',
+      game._meta?.text ?? '',
       level,
       winrateThreshold ?? '',
       scoreThreshold ?? '',

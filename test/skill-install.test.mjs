@@ -7,7 +7,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdirSync, readdirSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, parse } from 'node:path'
 import {
   ensureSkill, inspectSkill, readSkillSource, validateSkillRoot, linkResolution, SKILL_NAME, MODES,
 } from '../src/skill-install.js'
@@ -155,7 +155,7 @@ test('技能根形态校验：盘根 / 过浅 / 家目录本身 一律拒绝', (
 test('技能根是文件系统根时 ensureSkill 也拒绝（形态校验贯穿两条入口）', () => {
   const root = freshRoot('root-guard')
   const src = makeSource(root)
-  const res = ensureSkill({ srcDir: src, skillRoot: 'C:\\' })
+  const res = ensureSkill({ srcDir: src, skillRoot: parse(root).root })
   assert.equal(res.state, 'failed')
   assert.match(res.reason, /文件系统根|太浅/)
 })

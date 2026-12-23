@@ -1007,3 +1007,127 @@ test('写回: exec 缺席（面板路由）时也能落盘，且归属图先算�
   assert.ok(ctx.writes.length > writesBefore, '确实落盘了（旧实现取 exec.signal 会 TypeError）')
   assert.match(readFileSync(ctx.writes[ctx.writes.length - 1].path, 'utf8'), /TP\[/)
 })
+
+test('指定手查询：真实棋谱的 105 手候选逐一比对上一节点，不受失误排序或阈值影响', async () => {
+  const tool = ctx.registered.get('go_position_context')
+  const game = parseGame(readFileSync(fixture('real-analysis.sgf'), 'utf8'))
+  let checked = 0
+  for (const m of game.moves) {
+    const expected = game.moves[m.number - 2]?.analysis?.lz?.candidates?.slice(0, 3)
+    if (!expected?.length) continue
+    const r = await callJson(tool, WORKSPACE, { path: 'real.sgf', moveNumber: m.number })
+    assert.deepEqual(r.candidatesAtMove?.pv.map(p => [p.label, p.pv]),
+      expected.map(p => [p.coord, p.pv.slice(0, 6).join(' ')]), '第 ' + m.number + ' 手')
+    checked++
+  }
+  assert.equal(checked, 105)
+})
+
+test('区间内先筛选再截断，缓存隔离手数范围、条数、变化深度、文件内容和上下文窗口', async () => {
+  const review = ctx.registered.get('go_review_moves')
+  const ask = ctx.registered.get('go_position_context')
+  const range = { path: 'real.sgf', from: 1, to: 20, maxCandidates: 3 }
+  const read = args => callJson(review, WORKSPACE, { ...range, ...args })
+  assert.deepEqual((await read({})).candidates.map(c => c.moveNumber), [16, 15, 13])
+  assert.deepEqual((await read({ maxCandidates: 1 })).candidates.map(c => c.moveNumber), [16])
+  assert.deepEqual((await read({ from: 25, to: 50 })).candidates.map(c => c.moveNumber), [30, 31, 27])
+  assert.equal((await read({ pvDepth: 2 })).candidates[0].pv[0].pv.split(' ').length, 2)
+  const args = { path: 'real.sgf', moveNumber: 22, window: 1 }
+  assert.equal((await callJson(ask, WORKSPACE, args)).before.length, 1)
+  assert.equal((await callJson(ask, WORKSPACE, { ...args, window: 4 })).after.length, 4)
+  const same = { path: 'updated.sgf', moveNumber: 2 }
+  const change = p => writeFileSync(join(WORKSPACE, same.path),
+    '(;SZ[19];B[dd]LZ[KataGo 50 10 0 0\nmove ' + p + ' visits 2 winrate 5100 prior 1 scoreMean 0 pv ' + p + '];W[pp])')
+  change('D4')
+  assert.equal((await callJson(ask, WORKSPACE, same)).candidatesAtMove.pv[0].label, 'D4')
+  change('R3')
+  assert.equal((await callJson(ask, WORKSPACE, same)).candidatesAtMove.pv[0].label, 'R3')
+})
+
+test('指定手与下一手分开，白 22 改下 F16 时的棋盘上还没有 A17', async () => {
+  const tool = ctx.registered.get('go_position_context')
+  const args = { path: 'real.sgf', moveNumber: 22, point: 'A17' }
+  const r = await callJson(tool, WORKSPACE, args)
+  assert.equal(r.position.label, 'A17')
+  assert.equal(r.candidatesAtMove.pv[0].label, 'F16')
+  assert.equal(r.facts.baseMove, 21)
+  assert.equal(r.facts.toPlay, 'W')
+  assert.equal(r.facts.probe.legal, true)
+  const next = await callJson(tool, WORKSPACE, { ...args, mode: 'next' })
+  assert.equal(next.facts.baseMove, 22)
+  assert.equal(next.facts.toPlay, 'B')
+  assert.equal(next.facts.probe.reason, 'occupied')
+  assert.equal(next.facts.probe.group.color, 'W')
+  assert.match(tool.output.render(args, r)[0].text, /白.*A17[\s\S]*F16/)
+})
+
+test('部分有分析仍按目标补算，复用同手并隔离不同手数、开局和续下', async () => {
+  const path = 'partial.sgf'
+  const text = '(;SZ[19];B[pd]WV[0.5];W[dp]WV[0.5];B[dd];W[pp];B[kj])'
+  writeFileSync(join(WORKSPACE, path), text)
+  const queries = []
+  const subprocess = {
+    spawn(spec) {
+      const { analyzeTurns } = JSON.parse(spec.stdio.stdin.data)
+      queries.push(analyzeTurns)
+      const stdout = analyzeTurns.map(turnNumber => JSON.stringify({
+        turnNumber, moveInfos: [{ move: 'R16', order: 0, winrate: 0.55, visits: 30, scoreMean: 3, pv: ['R16', 'R17'] }],
+      })).join('\n')
+      return { done: Promise.resolve({ exitCode: 0 }), collected: { stdout: { readFrom: () => ({ text: stdout }) } } }
+    },
+  }
+  const host = makeCtx(WORKSPACE, { subprocess })
+  apply(host, Config({ ...CFG, engineDir: join(here, '..', 'engine') }))
+  const tool = host.registered.get('go_position_context')
+  for (const [moveNumber, mode] of [[3, 'replace'], [3, 'replace'], [4, 'replace'], [1, 'replace'], [5, 'next']]) {
+    const r = await callJson(tool, WORKSPACE, { path, moveNumber, mode })
+    assert.equal(r.candidatesAtMove?.pv[0].label, 'R16', JSON.stringify(r))
+    assert.equal(r.facts.recommended.legal, true)
+  }
+  assert.deepEqual(queries, [[2, 3], [3, 4], [0, 1], [5]])
+  assert.equal(readFileSync(join(WORKSPACE, path), 'utf8'), text)
+})
+
+test('真实 KataGo：无分析棋谱指定第 3 手，收到两节点并能验证推荐点', { skip: !process.env.KATAGO_PATH }, async () => {
+  const { spawnSync } = await import('node:child_process')
+  const path = 'real-kata-short.sgf'
+  writeFileSync(join(WORKSPACE, path), '(;SZ[19]KM[7.5];B[pd];W[dp];B[dd];W[pp])')
+  const queries = []
+  const host = makeCtx(WORKSPACE, { subprocess: {
+    spawn(spec) {
+      const { argv, cwd, stdio } = spec
+      queries.push(JSON.parse(stdio.stdin.data).analyzeTurns)
+      const r = spawnSync(argv[0], argv.slice(1), { cwd, input: stdio.stdin.data, encoding: 'utf8', timeout: 240000 })
+      if (r.error) throw r.error
+      return {
+        done: Promise.resolve({ exitCode: r.status }),
+        collected: { stdout: { readFrom: () => ({ text: r.stdout }) }, stderr: { readFrom: () => ({ text: r.stderr }) } },
+      }
+    },
+  } })
+  apply(host, Config({ ...CFG, engineDir: join(here, '..', 'engine'), kataGoPath: process.env.KATAGO_PATH, kataGoModel: process.env.KATAGO_MODEL ?? '', maxVisits: 2 }))
+  const tool = host.registered.get('go_position_context')
+  const result = await callJson(tool, WORKSPACE, { path, moveNumber: 3 })
+  assert.deepEqual(queries, [[2, 3]])
+  assert.equal(result.autoEngine?.moves, 2, result.engineNote)
+  assert.equal(result.facts.recommended.legal, true)
+  assert.equal(result.facts.recommended.color, 'B')
+  assert.equal(result.facts.recommended.label, result.candidatesAtMove.pv[0].label)
+  assert.equal(typeof result.candidatesAtMove.winrateLoss, 'number')
+  assert.equal((await callJson(tool, WORKSPACE, { path, moveNumber: 3 })).cached, true)
+  assert.equal(queries.length, 1)
+  console.log(tool.output.render({}, result)[0].text)
+})
+
+test('开局点选支持摆子题目；PL 决定行棋方，非法点有理由', async () => {
+  const path = 'setup-only.sgf'
+  writeFileSync(join(WORKSPACE, path), '(;SZ[9]AB[cc][gg]PL[W])')
+  const tool = ctx.registered.get('go_position_context')
+  const result = await callJson(tool, WORKSPACE, { path, mode: 'next', moveNumber: 0, point: 'C7' })
+  assert.equal(result.facts.toPlay, 'W')
+  assert.equal(result.facts.probe.reason, 'occupied')
+  assert.equal(result.facts.probe.group.color, 'B')
+  assert.deepEqual(result.before, [])
+  assert.match(tool.output.render({}, result)[0].text, /初始局面/)
+  await assert.rejects(() => call(tool, WORKSPACE, { path, mode: 'replace', moveNumber: 0 }), /不存在/)
+})

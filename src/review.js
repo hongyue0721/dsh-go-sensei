@@ -56,6 +56,28 @@ function severityRank(c) {
   return SEVERITY_ORDER[c.label?.key] ?? 99
 }
 
+/** 单手评价只比较落子前后两个节点，始终以落子者为视角。 */
+export function moveStats(game, index) {
+  const move = game.moves[index]
+  const prev = index > 0 ? game.moves[index - 1] : game.initial
+  const wBefore = winrateForColor(prev, move.color)
+  const wAfter = winrateForColor(move, move.color)
+  const sBefore = scoreForColor(prev, move.color)
+  const sAfter = scoreForColor(move, move.color)
+  const winrateLoss = wBefore !== undefined && wAfter !== undefined ? round1((wBefore - wAfter) * 100) : undefined
+  const scoreLoss = sBefore !== undefined && sAfter !== undefined ? round1(sBefore - sAfter) : undefined
+  return { prev, wBefore, wAfter, sBefore, sAfter, winrateLoss, scoreLoss }
+}
+
+/** 分类与候选查询独立。低于阈值的着法照样可以取到推荐点。 */
+export function problemLabel({ winrateLoss, scoreLoss }, { winrateThreshold = 0.03, scoreThreshold = 3 } = {}) {
+  const winrateHit = winrateLoss !== undefined && winrateLoss / 100 >= winrateThreshold
+  const scoreHit = scoreLoss !== undefined && scoreLoss >= scoreThreshold
+  if (!winrateHit && !scoreHit) return undefined
+  const label = classify((winrateLoss ?? 0) / 100) ?? classify((scoreLoss ?? 0) / 100)
+  return label ? { key: label.key, label: label.label } : { key: 'inaccuracy', label: '值得注意' }
+}
+
 /**
  * 识别问题手候选。
  * @param {object} game parseGame 的返回值
@@ -65,16 +87,16 @@ function severityRank(c) {
  * @param {number} [opts.pvDepth=6] 每候选保留的 PV 手数
  * @param {number} [opts.maxPvCandidates=3] 每手保留的候选点数
  * @param {number} [opts.minMove=1] 从第几手开始检视
+ * @param {number} [opts.maxMove=Infinity] 截止手（含），排序前生效
  * @param {number} [opts.maxCandidates=30] 返回候选上限（按严重度截断）
  * @returns {{ mode: 'analysis'|'theory', candidates: object[], summary: object }}
  */
 export function reviewGame(game, opts = {}) {
   const {
-    winrateThreshold = 0.03,
-    scoreThreshold = 3,
     pvDepth = 6,
     maxPvCandidates = 3,
     minMove = 1,
+    maxMove = Infinity,
     maxCandidates = 30,
   } = opts
 
@@ -86,24 +108,12 @@ export function reviewGame(game, opts = {}) {
   for (let i = 0; i < moves.length; i++) {
     const move = moves[i]
     lastMoveNumber = Math.max(lastMoveNumber, move.number)
-    if (move.number < minMove || move.pass) continue
+    if (move.number < minMove || move.number > maxMove || move.pass) continue
 
-    const prev = i > 0 ? moves[i - 1] : undefined
-    // 节点分析描述"落子后"局面：落子前 = 上一手节点，落子后 = 本手节点，均取落子者视角
-    const wBefore = prev ? winrateForColor(prev, move.color) : undefined
-    const wAfter = winrateForColor(move, move.color)
-    const sBefore = prev ? scoreForColor(prev, move.color) : undefined
-    const sAfter = scoreForColor(move, move.color)
+    const { prev, wBefore, wAfter, sBefore, sAfter, winrateLoss, scoreLoss } = moveStats(game, i)
     if (wBefore !== undefined && wAfter !== undefined) analyzedMoves += 1
-
-    // winrateLoss 以百分点计（27.5 = 27.5%），一位小数；scoreLoss 以目计
-    const winrateLoss = wBefore !== undefined && wAfter !== undefined ? round1((wBefore - wAfter) * 100) : undefined
-    const scoreLoss = sBefore !== undefined && sAfter !== undefined ? round1(sBefore - sAfter) : undefined
-    const winrateHit = winrateLoss !== undefined && winrateLoss / 100 >= winrateThreshold
-    const scoreHit = scoreLoss !== undefined && scoreLoss >= scoreThreshold
-    if (!winrateHit && !scoreHit) continue
-
-    const label = classify((winrateLoss ?? 0) / 100) ?? classify((scoreLoss ?? 0) / 100)
+    const label = problemLabel({ winrateLoss, scoreLoss }, opts)
+    if (!label) continue
     const analysis = move.analysis ?? {}
     // 候选点取**上一手节点**的分析：那里的行棋方正是本手落子者，
     // 所以它回答的是"第 N 手改下 X 会怎样"，且胜率天然是落子者自己视角
@@ -117,7 +127,7 @@ export function reviewGame(game, opts = {}) {
       color: move.color,
       coord: move.coord,
       coordLabel: move.coord ? coordLabel(move.coord, game.info?.size ?? 19).label : null,
-      label: label ? { key: label.key, label: label.label } : { key: 'inaccuracy', label: '值得注意' },
+      label,
       winrateLoss,
       scoreLoss,
       winrateBefore: wBefore !== undefined ? round1(wBefore * 100) : undefined,
@@ -187,9 +197,10 @@ export function aiCandidatesAtMove(game, moveNumber, opts = {}) {
   const { pvDepth = 6, maxCandidates = 3 } = opts
   const moves = game?.moves ?? []
   const index = moves.findIndex((m) => m.number === moveNumber)
-  // index 0 = 第 1 手：它前面没有节点，无从谈"改下哪里"
-  if (index <= 0) return undefined
-  return candidatesFromPrev(moves[index - 1], pvDepth, maxCandidates, game?.info?.size ?? 19)
+  // 末手后的追问仍可使用末节点。开局候选来自 turn 0。
+  if (index < 0 && moveNumber !== moves.length + 1) return undefined
+  const prev = moveNumber === 1 ? game.initial : index < 0 ? moves.at(-1) : moves[index - 1]
+  return candidatesFromPrev(prev, pvDepth, maxCandidates, game?.info?.size ?? 19)
 }
 
 /**
@@ -208,9 +219,8 @@ export function aiCandidatesByMove(game, opts = {}) {
   const size = game?.info?.size ?? 19
   const out = {}
   let count = 0
-  // 从第 2 手起：第 1 手没有"上一手节点"
-  for (let i = 1; i < moves.length && count < limit; i++) {
-    const pv = candidatesFromPrev(moves[i - 1], pvDepth, maxCandidates, size)
+  for (let i = 0; i < moves.length && count < limit; i++) {
+    const pv = candidatesFromPrev(i === 0 ? game.initial : moves[i - 1], pvDepth, maxCandidates, size)
     if (pv === undefined || pv.length === 0) continue
     out[String(moves[i].number)] = pv
     count += 1

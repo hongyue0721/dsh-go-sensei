@@ -732,7 +732,7 @@ test('路由: /go-sensei/diagram 渲染配图 SVG（含变化图编号与三角�
   assert.equal(route.kind, 'exact')
 
   const query = '/go-sensei/diagram?path=' + encodeURIComponent(fixture('real-analysis.sgf'))
-    + '&move=20&seq=' + encodeURIComponent('Q16,D4,B:R6')
+    + '&move=20&seq=' + encodeURIComponent('F16,G18,B:R6')
     + '&marks=' + encodeURIComponent('triangle:C10')
     + '&cap=' + encodeURIComponent('第 20 手后的变化')
   const res = {
@@ -771,7 +771,7 @@ test('工具: go_draw_diagram 返回可在对话里直接嵌入的 Markdown 图�
   const value = await tool.execute({
     path: fixture('real-analysis.sgf'),
     moveNumber: 20,
-    sequence: ['Q16', 'D4', 'B:R6'],
+    sequence: ['F16', 'G18', 'B:R6'],
     marks: ['triangle:C10', 'label:Q16:A'],
     caption: '黑 1 断之后',
   }, exec)
@@ -780,7 +780,7 @@ test('工具: go_draw_diagram 返回可在对话里直接嵌入的 Markdown 图�
   assert.ok(value.markdown.includes(value.url), 'Markdown 里的 URL 必须与返回的 url 一致')
   assert.equal(value.moveNumber, 20)
   assert.equal(value.size, 19)
-  assert.deepEqual(value.numbered, ['1. Q16 黑', '2. D4 白', '3. R6 黑'],
+  assert.deepEqual(value.numbered, ['1. F16 黑', '2. G18 白', '3. R6 黑'],
     '第 20 手是白 → 之后轮到黑（第三手另显式写了 B:R6，颜色要照它）')
   assert.deepEqual(value.marks, ['triangle C10', 'label Q16（A）'])
   assert.deepEqual(value.skipped, [])
@@ -788,9 +788,15 @@ test('工具: go_draw_diagram 返回可在对话里直接嵌入的 Markdown 图�
   const rendered = tool.output.render({}, value).map((b) => b.text).join('\n')
   assert.ok(rendered.includes(value.markdown), 'render 要回显可粘贴的 Markdown 行')
 
-  // 无法解析的项如实报出，不静默丢掉
-  const partial = await tool.execute({ path: fixture('real-analysis.sgf'), sequence: ['Q16', 'Q99'] }, exec)
-  assert.deepEqual(partial.skipped, ['Q99'])
+  // 第 1 手已占 Q16。不能在已占的点上再画一颗棋，也不能丢掉非法项后继续换色。
+  const path = fixture('real-analysis.sgf')
+  await assert.rejects(() => tool.execute({ path, moveNumber: 20, sequence: ['Q16'] }, exec), /Q16.*已有棋子/)
+  await assert.rejects(() => tool.execute({ path, sequence: ['Q16', 'Q99'] }, exec), /Q99/)
+  const alt = await tool.execute({ path, moveNumber: 22, mode: 'replace', sequence: ['F16', 'G18'] }, exec)
+  assert.equal(alt.moveNumber, 21)
+  assert.deepEqual(alt.numbered, ['1. F16 白', '2. G18 黑'])
+  const next = await tool.execute({ path, moveNumber: 22, mode: 'next', sequence: ['F16'] }, exec)
+  assert.deepEqual(next.numbered, ['1. F16 黑'])
 })
 
 test('工具: 没有 Web 服务器时 go_draw_diagram 如实报错（不编造 URL）', async () => {
@@ -2610,7 +2616,7 @@ test('工具: 桌面端（dsh-app）把配图落盘成本机 SVG，并用文件�
 
     // ② 工具出图：markdown 指向本机文件路径（必须整体转义，Windows 路径常带空格）
     const value = await tool.execute({
-      path: sgf, moveNumber: 20, sequence: ['Q16', 'D4'], marks: ['triangle:C10'], caption: '桌面端配图',
+      path: sgf, moveNumber: 20, sequence: ['F16', 'G18'], marks: ['triangle:C10'], caption: '桌面端配图',
     }, exec)
     assert.equal(typeof value.imagePath, 'string', '桌面端要落盘并回报路径')
     assert.equal(value.imagePath, join(dir, '.go-sensei', value.imagePath.split(/[\\/]/).pop()),
@@ -2642,7 +2648,7 @@ test('工具: 桌面端（dsh-app）把配图落盘成本机 SVG，并用文件�
 
     // ④ 同一组参数重复调用：文件名带内容指纹，不堆文件
     const again = await tool.execute({
-      path: sgf, moveNumber: 20, sequence: ['Q16', 'D4'], marks: ['triangle:C10'], caption: '桌面端配图',
+      path: sgf, moveNumber: 20, sequence: ['F16', 'G18'], marks: ['triangle:C10'], caption: '桌面端配图',
     }, exec)
     assert.equal(again.imagePath, value.imagePath, '同样参数应复用同一个文件')
   } finally {
@@ -2737,5 +2743,29 @@ test('client: 对话一挂载就上报页面来源（用户没开过 Go 面板�
     globalThis.fetch = originalFetch
     if (originalLocation === undefined) delete globalThis.location
     else globalThis.location = originalLocation
+  }
+})
+test('棋盘点击：有无名条、不同缩放比例和偏移时，每个交叉点都与棋盘标签一致', () => {
+  const { plugin, react } = loadClient()
+  const { renderBoard, boardLabel } = plugin.__internals
+  for (const size of [9, 13, 19]) for (const named of [false, true]) {
+    react.reset()
+    let result
+    const nodes = walk(renderBoard({
+      board: { size, moves: [] }, upto: 0, players: named ? { black: '甲' } : {},
+      onPick: (x, y) => { result = boardLabel(x, y, size) },
+    }))
+    const props = (key) => nodes.find(n => n.props?.key === key).props
+    const hit = props('hit')
+    for (const scale of [3.75, 6]) {
+      const box = { left: 41, top: 67 + (named ? 6 * scale : 0), width: hit.width * scale, height: hit.height * scale }
+      for (let x = 0; x < size; x++) for (let y = 0; y < size; y++) {
+        hit.onClick({
+          currentTarget: { getBoundingClientRect: () => box },
+          clientX: box.left + props('v' + x).x1 * scale, clientY: box.top + props('h' + y).y1 * scale,
+        })
+        assert.equal(result, 'ABCDEFGHJKLMNOPQRST'[x] + (size - y), 'size=' + size + ', named=' + named)
+      }
+    }
   }
 })

@@ -35,20 +35,18 @@ test('buildDiagramSpec: 变化图起始颜色随基准手数轮转（图上的�
   const game = load('real-analysis.sgf')
   const points = (spec) => spec.sequence.points.map((p) => `${p.color}${p.x},${p.y}`)
   // 第 20 手是白 → 之后的盘面轮到黑，变化图第一手默认黑
-  const at20 = buildDiagramSpec({ game, move: 20, seqTokens: ['Q16'] })
+  const at20 = buildDiagramSpec({ game, move: 20, seqTokens: ['F16'] })
   assert.equal(at20.move, 20)
   assert.equal(points(at20)[0].charAt(0), 'B')
   // 第 21 手是黑 → 之后轮到白
-  const at21 = buildDiagramSpec({ game, move: 21, seqTokens: ['Q16'] })
+  const at21 = buildDiagramSpec({ game, move: 21, seqTokens: ['F16'] })
   assert.equal(points(at21)[0].charAt(0), 'W')
   // 开局（move=0）黑先
   assert.equal(points(buildDiagramSpec({ game, move: 0, seqTokens: ['Q16'] }))[0].charAt(0), 'B')
-  // 显式写颜色的项照它，并影响后续轮转
-  const explicit = buildDiagramSpec({ game, move: 20, seqTokens: ['W:Q16', 'D4'] })
-  assert.deepEqual(points(explicit).map((p) => p.charAt(0)), ['W', 'B'])
-  // 解析不了的项如实记在 skipped 里（不静默丢；记号里带形状前缀，与调用方给的原文一致）
-  const bad = buildDiagramSpec({ game, move: 20, seqTokens: ['Q99'], markTokens: ['triangle:Z9'] })
-  assert.deepEqual(bad.sequence.skipped, ['Q99'])
+  // 不允许显式颜色篡改当前行棋方；无效步骤不能导致后续颜色错位。
+  assert.throws(() => buildDiagramSpec({ game, move: 20, seqTokens: ['W:F16', 'G18'] }), /黑方/)
+  assert.throws(() => buildDiagramSpec({ game, move: 20, seqTokens: ['Q99', 'G18'] }), /Q99/)
+  const bad = buildDiagramSpec({ game, move: 20, markTokens: ['triangle:Z9'] })
   assert.deepEqual(bad.marks.skipped, ['triangle:Z9'])
 })
 

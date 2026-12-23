@@ -785,9 +785,8 @@ window.__ModuleLoader__.load({
             try {
               var box = event.currentTarget.getBoundingClientRect()
               var px = (event.clientX - box.left) / (box.width || 1) * BOARD_VIEW
-              // 纵向要按**整个视口**（名条 + 棋盘）换算，再减掉名条 ——
-              // 否则有名条时点哪一手都会偏上一条的高度。
-              var py = (event.clientY - box.top) / (box.height || 1) * boardViewH - nameBand
+              // hit 与棋盘一起平移，box 已经扣除了姓名栏，纵横均按棋盘本身换算。
+              var py = (event.clientY - box.top) / (box.height || 1) * BOARD_VIEW
               var gx = Math.round((px - BOARD_PAD) / step)
               var gy = Math.round((py - BOARD_PAD) / step)
               opts.onPick(Math.max(0, Math.min(size - 1, gx)), Math.max(0, Math.min(size - 1, gy)))
@@ -799,7 +798,6 @@ window.__ModuleLoader__.load({
       }
 
       // 名条以下的所有盘面内容整体下移一条：坐标、棋子、标记的算法一个字不改。
-      // 点击换算已按整个视口（boardViewH）折算，见上面的 hit 矩形。
       var viewLevel = kids.slice(0, contentFrom)
       var bodyKids = kids.slice(contentFrom)
       kids = viewLevel.concat([
@@ -838,7 +836,7 @@ window.__ModuleLoader__.load({
       if (!data || !data.board) return ''
       var label = boardLabel(x, y, data.board.size)
       return '追问：第 ' + upto + ' 手之后的局面，如果下在 ' + label
-        + ' 会怎样？请讲讲这一手的价值与后续变化，并画一张变化图（1、2、3…标出顺序）。'
+        + ' 会怎样？按下一手分析（mode=next），请讲讲这一手的价值与后续变化，并画一张变化图（1、2、3…标出顺序）。'
         + (data.path ? '（棋谱：' + data.path + '）' : '')
     }
 
@@ -1707,7 +1705,7 @@ window.__ModuleLoader__.load({
         ? '，AI 推荐 ' + candidate.pv[0].label
         : ''
       return '追问：第 ' + candidate.moveNumber + ' 手' + where + suggest
-        + '，这手为什么不好？改下哪里会更好？请结合局面与候选变化讲解，'
+        + '，这手为什么不好？改下哪里会更好？请用落子前的局面（mode=replace）结合候选变化讲解，'
         + '并画一张变化图（1、2、3…标出顺序，关键棋子用三角形标出）。'
         + (path ? '（棋谱：' + path + '）' : '')
     }

@@ -1,3 +1,5 @@
+import { startBoard, replayMove, asGrid } from './board.js'
+
 // src/territory.js — 形势判断：把引擎的归属图判成「黑地 / 白地 / 未定」三档
 //
 // 口径照 Lizzieyzy 的 KataEstimate.java（用户 2026-09-19 指定），规则三条：
@@ -33,68 +35,16 @@ export function createReplayer(compact) {
   const n = size * size
   const moves = compact?.moves ?? []
   const board = new Uint8Array(n)
-  for (const [x, y] of compact?.setup?.black ?? []) board[y * size + x] = BLACK
-  for (const [x, y] of compact?.setup?.white ?? []) board[y * size + x] = WHITE
-  let capturedBlack = 0 // 黑方被提掉的子
-  let capturedWhite = 0 // 白方被提掉的子
-
-  const neighbors = (x, y) => {
-    const out = []
-    if (x > 0) out.push([x - 1, y])
-    if (x < size - 1) out.push([x + 1, y])
-    if (y > 0) out.push([x, y - 1])
-    if (y < size - 1) out.push([x, y + 1])
-    return out
-  }
-  const groupAt = (x, y) => {
-    const color = board[y * size + x]
-    const seen = new Set()
-    const stones = []
-    const libs = new Set()
-    const stack = [[x, y]]
-    while (stack.length > 0) {
-      const [cx, cy] = stack.pop()
-      const key = cy * size + cx
-      if (seen.has(key)) continue
-      seen.add(key)
-      stones.push([cx, cy])
-      for (const [nx, ny] of neighbors(cx, cy)) {
-        const v = board[ny * size + nx]
-        if (v === EMPTY) libs.add(ny * size + nx)
-        else if (v === color && !seen.has(ny * size + nx)) stack.push([nx, ny])
-      }
-    }
-    return { stones, libs }
-  }
-
-  const step = (m) => {
-    if (!m || m.pass || m.x < 0 || m.y < 0 || m.x >= size || m.y >= size) return
-    const color = m.c === 'B' ? BLACK : WHITE
-    board[m.y * size + m.x] = color
-    const opp = color === BLACK ? WHITE : BLACK
-    for (const [nx, ny] of neighbors(m.x, m.y)) {
-      if (board[ny * size + nx] !== opp) continue
-      const g = groupAt(nx, ny)
-      if (g.libs.size === 0) {
-        for (const [sx, sy] of g.stones) board[sy * size + sx] = EMPTY
-        if (opp === BLACK) capturedBlack += g.stones.length
-        else capturedWhite += g.stones.length
-      }
-    }
-    const own = groupAt(m.x, m.y)
-    if (own.libs.size === 0) {
-      for (const [sx, sy] of own.stones) board[sy * size + sx] = EMPTY
-      if (color === BLACK) capturedWhite += own.stones.length
-      else capturedBlack += own.stones.length
-    }
-  }
-
+  let state = startBoard(compact)
+  asGrid(state, board)
   return {
-    board,
-    size,
-    moves,
-    step,
-    captures: () => ({ capturedBlack, capturedWhite }),
+    board, size, moves,
+    step(m) {
+      if (!m) return
+      state = replayMove(state, m)
+      asGrid(state, board)
+    },
+    captures: () => ({ capturedBlack: state.getCaptures(-1), capturedWhite: state.getCaptures(1) }),
   }
 }
 

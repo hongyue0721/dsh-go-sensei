@@ -9,33 +9,19 @@ import { dirname } from 'node:path'
 import { readFileSync } from 'node:fs'
 import { reviewGame } from './review.js'
 
+import { coordLabel } from './sgf.js'
+import GoBoard from '@sabaki/go-board'
+
 const COLLECT_BYTES = 64 * 1024 * 1024
 const GRACE_MS = 15000
 
-function sgfToKataCoord(coord, size) {
-  if (coord === null || coord === undefined) return 'pass'
-  const alphabet = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'
-  const x = alphabet.indexOf(coord[0])
-  const y = alphabet.indexOf(coord[1])
-  const letters = 'ABCDEFGHJKLMNOPQRSTUVWXYZ'
-  return `${letters[x]}${size - y}`
-}
-
-// 19 路标准让子摆点（x 自左、y 自下、0 起）
-const HANDICAP_POINTS = {
-  2: [[3, 3], [15, 15]],
-  3: [[3, 3], [15, 15], [3, 15]],
-  4: [[3, 3], [15, 15], [3, 15], [15, 3]],
-  5: [[3, 3], [15, 15], [3, 15], [15, 3], [9, 9]],
-  6: [[3, 3], [9, 3], [15, 3], [3, 15], [9, 15], [15, 15]],
-  7: [[3, 3], [9, 3], [15, 3], [3, 15], [9, 15], [15, 15], [9, 9]],
-  8: [[3, 3], [9, 3], [15, 3], [3, 9], [15, 9], [3, 15], [9, 15], [15, 15]],
-  9: [[3, 3], [9, 3], [15, 3], [3, 9], [15, 9], [3, 15], [9, 15], [15, 15], [9, 9]],
-}
-
-function xyToKataCoord(x, y, size) {
-  const letters = 'ABCDEFGHJKLMNOPQRSTUVWXYZ'
-  return `${letters[x]}${size - y}`
+// AB/AW 已由解析器从 moves 分离。只兼容旧式、以连续黑手开头的让子记录。
+function handicapOffset(game) {
+  const count = game.info.handicap ?? 0
+  if (count < 2 || game.setup?.black?.length || game.setup?.white?.length) return 0
+  let prefix = 0
+  while (prefix < count && game.moves[prefix]?.color === 'B') prefix++
+  return prefix >= count - 1 ? prefix : 0
 }
 
 /**
@@ -61,27 +47,35 @@ export function buildKataJsonQuery(game, from, to, maxVisits) {
     // 代价是每手多 ~361 个浮点数（用户 2026-09-19 已确认接受）。
     includeOwnership: true,
   }
-  const handicap = info.handicap ?? 0
-  const offset = handicap >= 2 ? handicap - 1 : 0
-  let start = 0
-  if (handicap >= 2) {
-    const points = HANDICAP_POINTS[handicap]
-    if (!points) throw new Error(`暂不支持让 ${handicap} 子的补算（支持 2~9 子）`)
-    query.initialStones = points.map(([x, y]) => ['B', xyToKataCoord(x, y, info.size)])
-    query.initialPlayer = 'W'
-    start = offset // SGF 前 N-1 手即摆子，从白方第一手开始重放
+  const offset = handicapOffset(game)
+  const label = coord => coordLabel(coord, info.size).label
+  const setup = [
+    ...(game.setup?.black ?? []).map(c => ['B', label(c)]),
+    ...(game.setup?.white ?? []).map(c => ['W', label(c)]),
+  ]
+  if (!setup.length && info.handicap >= 2) {
+    if (info.handicap > 9) throw new Error('让子超过 9 子时请提供 AB 摆子')
+    const board = GoBoard.fromDimensions(info.size)
+    const placed = game.moves.slice(0, offset).map(m => label(m.coord))
+    for (const p of board.getHandicapPlacement(info.handicap)) {
+      const at = board.stringifyVertex(p)
+      if (placed.length < info.handicap && !placed.includes(at)) placed.push(at)
+    }
+    setup.push(...placed.map(at => ['B', at]))
+  }
+  if (setup.length) query.initialStones = setup
+  if (setup.length || info.initialPlayer || from === 0) {
+    query.initialPlayer = game.moves[offset]?.color ?? info.initialPlayer ?? (info.handicap >= 2 ? 'W' : 'B')
   }
   const moves = game.moves
-  const replayUntil = Math.min(to, moves.length)
-  for (let i = start; i < replayUntil; i++) {
+  for (let i = offset; i < Math.min(to, moves.length); i++) {
     const m = moves[i]
-    query.moves.push([m.color, m.pass ? 'pass' : sgfToKataCoord(m.coord, info.size)])
+    query.moves.push([m.color, m.pass ? 'pass' : label(m.coord)])
   }
-  // turn N = 重放序列中第 N 手之后的局面；SGF 手数 = turn + offset
-  const turnFrom = Math.max(1, from - offset)
-  const turnTo = to - offset
-  if (turnTo < 1) throw new Error('补算区间全部位于让子摆子内，请从实际落子手开始')
-  for (let t = turnFrom; t <= turnTo && t <= moves.length - offset; t++) query.analyzeTurns.push(t)
+  const turnFrom = Math.max(from === 0 ? 0 : 1, from - offset)
+  const turnTo = Math.min(to, moves.length) - offset
+  if (turnTo < turnFrom) throw new Error('补算区间全部位于让子摆子内，请从实际落子手开始')
+  for (let t = turnFrom; t <= turnTo; t++) query.analyzeTurns.push(t)
   return JSON.stringify(query) + '\n'
 }
 
@@ -436,9 +430,7 @@ export async function runKataAnalyze(spawn, opts) {
       )
     }
   }
-  // turn -> SGF 手数映射（让子棋谱前 N-1 手是摆子，turn 与 SGF 手数差 offset）
-  const handicap = game.info?.handicap ?? 0
-  const offset = handicap >= 2 ? handicap - 1 : 0
+  const offset = handicapOffset(game)
   // 胜率口径：由 analysis 配置的 reportAnalysisWinratesAs 决定（见 readWinrateFrame）。
   // 读不到配置文件文本时按 KataGo 默认（SIDETOMOVE = 行棋方视角）。
   let frame = 'mover'
@@ -454,8 +446,10 @@ export async function runKataAnalyze(spawn, opts) {
   const merged = { ...game, moves: game.moves.map((m) => ({ ...m })) }
   for (const [turnNumber, moveInfos] of byMove) {
     const idx = turnNumber - 1 + offset
-    if (idx < 0 || idx >= merged.moves.length) continue
-    const move = merged.moves[idx]
+    if (idx < -1 || idx >= merged.moves.length) continue
+    // turn 0 是开局，用与首手相反的虚拟落子者复用候选和视角换算，不改 SGF 手数。
+    if (idx === -1) merged.initial = { color: merged.moves[0]?.color === 'W' ? 'B' : 'W' }
+    const move = idx === -1 ? merged.initial : merged.moves[idx]
     // move.color = 该手落子者；口径换算必须知道它（见 toLzLikeAnalysis）
     const analysis = toLzLikeAnalysis(moveInfos[0], move.color, { winrateFrame: frame })
     // 候选来自该 turn 的全部 moveInfos（按 order 升序），而非仅有最优那一手 ——
@@ -475,6 +469,7 @@ export async function runKataAnalyze(spawn, opts) {
     pvDepth: 6,
     maxPvCandidates: 3,
     minMove: from,
+    maxMove: to,
     maxCandidates: 50,
   })
   return {

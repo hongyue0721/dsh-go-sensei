@@ -18,7 +18,8 @@ import {
   territoryOfMove,
   MAX_SGF_CHARS,
 } from './sgf.js'
-import { reviewGame, inferLevel, RANKS } from './review.js'
+import { positionFacts, pointLabel as coordLabelOf } from './board.js'
+import { reviewGame, moveStats, problemLabel, aiCandidatesAtMove, inferLevel, RANKS } from './review.js'
 import { ReviewCache, gameFingerprint } from './cache.js'
 import { resolveEngine, describeEngine } from './engine-resolve.js'
 import { senseiPathFor, diagramPathFor } from './derived.js'
@@ -252,15 +253,13 @@ function reviewToolValue(game, cfg, args) {
   const opts = {
     winrateThreshold: args.winrateThreshold ?? cfg.winrateThreshold,
     scoreThreshold: args.scoreThreshold ?? cfg.scoreThreshold,
-    pvDepth: args.pvDepth ?? cfg.pvDepth,
+    pvDepth: Math.min(100, Math.max(1, args.pvDepth ?? cfg.pvDepth ?? 6)),
     maxPvCandidates: 3,
     minMove: args.from ?? 1,
-    maxCandidates: Math.min(args.maxCandidates ?? cfg.maxCandidates, MAX_CANDIDATES_CAP),
+    maxMove: args.to ?? Infinity,
+    maxCandidates: Math.max(1, Math.min(args.maxCandidates ?? cfg.maxCandidates ?? 10, MAX_CANDIDATES_CAP)),
   }
   const review = reviewGame(game, opts)
-  if (args.to !== undefined) {
-    review.candidates = review.candidates.filter((c) => c.moveNumber <= args.to)
-  }
   return { review, level }
 }
 
@@ -348,6 +347,7 @@ function goReviewMoves(ctx, cfg, cache, policy) {
       type: 'object',
       properties: {
         path: { type: 'string', description: 'SGF 文件路径（绝对路径，或相对当前会话工作区）' },
+        pvDepth: { type: 'integer', description: '每条变化保留的手数（1–100）' },
         from: { type: 'number', description: '起始手数（含），默认 1' },
         to: { type: 'number', description: '结束手数（含），默认最后一手' },
         winrateThreshold: { type: 'number', description: '胜率落差阈值（0~1 小数，默认 0.03）' },
@@ -412,18 +412,17 @@ function goReviewMoves(ctx, cfg, cache, policy) {
     },
     async execute(args, exec) {
       const game = await readGameFile(ctx, exec, args.path, policy(exec))
+      const from = Math.max(1, Math.trunc(args.from ?? 1))
+      const to = Math.min(game.moves.length, Math.trunc(args.to ?? game.moves.length))
+      if (game.moves.length && from > to) throw new Error(`区间非法：from=${from} > to=${to}`)
       const key = cache.keyFor(game, {
         level: args.level ?? cfg.level,
         winrateThreshold: args.winrateThreshold ?? cfg.winrateThreshold,
         scoreThreshold: args.scoreThreshold ?? cfg.scoreThreshold,
-        scope: 'review',
+        scope: JSON.stringify(['review', from, to, args.maxCandidates ?? cfg.maxCandidates, args.pvDepth ?? cfg.pvDepth]),
       })
       const cachedValue = cache.get(key)
       if (cachedValue !== undefined) return { ...cachedValue, cached: true, cacheKey: key }
-
-      const from = Math.max(1, Math.trunc(args.from ?? 1))
-      const totalMoves = game.moves.length
-      const to = Math.min(totalMoves, Math.trunc(args.to ?? totalMoves))
 
       // 无分析数据 + 已配置引擎 → 自动补算，而不是降级成「未发现问题手」。
       // 任务书 §一 的数据侧就是两条路径，第二条正是「插件经 ctx.subprocess 自起
@@ -438,7 +437,7 @@ function goReviewMoves(ctx, cfg, cache, policy) {
         ? await writeAnalysisBack(ctx, exec, policy(exec), game).catch(() => undefined)
         : undefined
 
-      const { review, level } = reviewToolValue(game, cfg, args)
+      const { review, level } = reviewToolValue(game, cfg, { ...args, from, to })
       const value = {
         path: displayPathOf(game),
         // 仅在有补算结果/失败原因时写入该键；否则交由 compact 剔除。
@@ -468,22 +467,46 @@ function goReviewMoves(ctx, cfg, cache, policy) {
         ),
         summary: compact(review.summary),
       }
-      cache.set(key, value)
+      if (!autoEngine?.failed) cache.set(key, value)
       return { ...value, cached: false }
     },
   }
+}
+
+function factsText(facts) {
+  const side = color => color === 'B' ? '黑' : '白'
+  const group = g => side(g.color) + '棋 ' + g.stones.join('、') + ' 共 ' + g.liberties + ' 气（' + g.libertyPoints.join('、') + '）'
+  const lines = [
+    `基准：第 ${facts.baseMove} 手后，轮到${side(facts.toPlay)}。配图从这一局面开始。`,
+  ]
+  for (const [name, p] of [['实战', facts.played], ['指定点', facts.probe], ['首选', facts.recommended]]) {
+    if (!p) continue
+    const reason = { occupied: '已有棋子', offBoard: '坐标无效', ko: '违反简单劫禁', suicide: '自杀' }
+    const details = [name + ' ' + p.label, p.legal ? '可下' : reason[p.reason]]
+    if (p.captured?.length) details.push('提掉 ' + p.captured.join('、'))
+    if (p.joinedGroups >= 2) details.push('连接 ' + p.joinedGroups + ' 块棋')
+    for (const g of p.adjacentBefore ?? []) {
+      if (g.atari) details.push('落子前' + group(g))
+    }
+    if (p.group) details.push((p.legal ? '落子后' : '') + group(p.group))
+    for (const g of p.adjacentOpponentsAfter ?? []) details.push('相邻' + group(g))
+    lines.push(details.join('，'))
+  }
+  return lines
 }
 
 function goPositionContext(ctx, cfg, cache, policy) {
   return {
     name: 'go_position_context',
     description:
-      '获取某手前后的局面上下文：该手坐标与颜色、前后各 window 手的序列、该手若为问题手的 AI 候选与 PV、当前局面胜率/目差。供复盘追问（如"第 N 手改下 X 会怎样"）使用。',
+      '指定手必用。replace（默认）分析第 N 手改下，next 分析第 N 手之后续下。返回基准手数、行棋方、棋块、气点、提子及 AI 候选。point 可试下或检查指定棋串。缺少本手分析时按需调用 KataGo。',
     parameters: {
       type: 'object',
       properties: {
         path: { type: 'string', description: 'SGF 文件路径（绝对路径，或相对当前会话工作区）' },
-        moveNumber: { type: 'number', description: '要查看的手数（1-based）' },
+        moveNumber: { type: 'integer', description: '指定第 N 手；next 允许 0 表示初始局面' },
+        mode: { type: 'string', enum: ['replace', 'next'], description: '改下本手用 replace，之后续下用 next' },
+        point: { type: 'string', description: '可选，检查该点的已有棋串，或试下该点（如 Q16）' },
         window: { type: 'number', description: '前后各取多少手（默认 6，上限 20）' },
         level: { type: 'string', description: `讲解难度覆盖：${RANKS.join('/')}/auto` },
       },
@@ -502,19 +525,24 @@ function goPositionContext(ctx, cfg, cache, policy) {
           before: { type: 'array', items: { type: 'object' } },
           after: { type: 'array', items: { type: 'object' } },
           candidatesAtMove: { type: 'object' },
+          facts: { type: 'object' },
+          autoEngine: { type: 'object' },
           engineNote: { type: 'string' },
         },
-        required: ['path', 'moveNumber', 'level', 'cached', 'position', 'before', 'after'],
+        required: ['path', 'moveNumber', 'level', 'cached', 'position', 'before', 'after', 'facts'],
       },
       render: (args, value) => {
         const move = value.position
         const lines = [
-          `${value.cached ? '🔄 来自缓存。' : ''}第 ${move.number} 手 ${move.color === 'B' ? '黑' : '白'}${move.label ? ` 下在 ${move.label}` : '（虚着）'}。`,
+          move.number === 0 ? '初始局面。' : `${value.cached ? '🔄 来自缓存。' : ''}第 ${move.number} 手 ${move.color === 'B' ? '黑' : '白'}${move.label ? ` 下在 ${move.label}` : '（虚着）'}。`,
           value.before.length > 0 ? `此前：${value.before.map((m) => `${m.number}(${m.label})`).join(' ')}` : '（第 1 手，无前序）',
           value.after.length > 0 ? `此后：${value.after.map((m) => `${m.number}(${m.label})`).join(' ')}` : '（已到末手）',
         ]
+        lines.push(...factsText(value.facts))
         const c = value.candidatesAtMove
-        if (c && c.pv && c.pv.length > 0) {
+        if (c?.winrateLoss !== undefined) lines.push(`实战胜率${c.winrateLoss < 0 ? '增加' : '损失'} ${Math.abs(c.winrateLoss)} 个百分点`)
+        if (c?.scoreLoss !== undefined) lines.push(`实战目差${c.scoreLoss < 0 ? '增加' : '损失'} ${Math.abs(c.scoreLoss)} 目`)
+        if (value.facts.recommended?.legal !== false && c?.pv?.length) {
           lines.push(`AI 候选：${c.pv.map((p) => `${p.label}（胜率 ${p.winratePct}%，变化 ${p.pv}）`).join('；')}`)
         }
         if (value.engineNote) lines.push(value.engineNote)
@@ -523,61 +551,68 @@ function goPositionContext(ctx, cfg, cache, policy) {
     },
     async execute(args, exec) {
       const game = await readGameFile(ctx, exec, args.path, policy(exec))
-      const moveNumber = Math.trunc(args.moveNumber)
-      if (moveNumber < 1 || moveNumber > game.moves.length) {
+      const moveNumber = args.moveNumber
+      const mode = args.mode ?? 'replace'
+      if (!Number.isInteger(moveNumber) || moveNumber < (mode === 'next' ? 0 : 1) || moveNumber > game.moves.length) {
         throw new Error(`第 ${moveNumber} 手不存在：本局共 ${game.moves.length} 手`)
       }
+      if (!['replace', 'next'].includes(mode)) throw new Error('mode 必须是 replace 或 next')
+      const baseMove = mode === 'replace' ? moveNumber - 1 : moveNumber
+      const point = args.point?.trim().toUpperCase()
       const level = effectiveLevel(cfg, game, args.level)
-      const key = cache.keyFor(game, { level, scope: `context:${moveNumber}` })
+      const windowSize = Math.min(Math.max(Math.trunc(args.window ?? 6), 1), 20)
+      const key = cache.keyFor(game, {
+        level, scope: JSON.stringify(['context', moveNumber, mode, point, windowSize, cfg.pvDepth, cfg.maxVisits]),
+      })
       const cachedValue = cache.get(key)
       if (cachedValue !== undefined) return { ...cachedValue, cached: true }
 
-      const windowSize = Math.min(Math.max(args.window ?? 6, 1), 20)
+      // 改下取落子前节点，续下取落子后节点；单手查询绝不经过全局排名。
+      const readPv = () => aiCandidatesAtMove(game, baseMove + 1, { pvDepth: cfg.pvDepth, maxCandidates: 3 })
       const idx = moveNumber - 1
+      const prior = mode === 'replace' ? moveStats(game, idx) : {}
+      const needsScore = mode === 'replace' && prior.winrateLoss === undefined && prior.scoreLoss === undefined
+      const missing = !readPv()?.length
+      let autoEngine
+      if (missing || needsScore) {
+        // 缺少候选时也查落子后的局面以便比较。同一盘的其他局面有数据不能替代本手。
+        const from = missing || (prior.wBefore === undefined && prior.sBefore === undefined) ? baseMove : moveNumber
+        const result = await autoComputeIfNeeded(ctx, cfg, game, {
+          from, to: moveNumber, targeted: true, signal: exec.signal,
+        })
+        autoEngine = result.autoEngine
+      }
       const move = game.moves[idx]
       const fmt = (m) => ({
-        number: m.number,
-        color: m.color,
-        coord: m.coord,
+        number: m.number, color: m.color, coord: m.coord,
         label: m.coord ? coordLabel(m.coord, game.info.size).label : '虚着',
       })
-      const review = reviewGame(game, {
-        winrateThreshold: cfg.winrateThreshold,
-        scoreThreshold: cfg.scoreThreshold,
-        pvDepth: cfg.pvDepth,
-        maxPvCandidates: 3,
-        minMove: moveNumber,
-        maxCandidates: 1,
-      })
-      const atMove = review.candidates.find((c) => c.moveNumber === moveNumber)
-
-      let engineNote
-      if (game.moves.every((m) => m.analysis === null)) {
-        engineNote = '棋谱无 AI 分析数据；如需精确候选点，请配置 KataGo 后使用 go_engine_analyze 补算，或基于棋理讨论。'
+      const pv = readPv()
+      const facts = positionFacts(compactBoard(game), baseMove, mode, point, pv?.[0]?.label)
+      const stats = mode === 'replace' ? moveStats(game, idx) : {}
+      const classification = mode === 'replace' && !move.pass ? problemLabel(stats, cfg) : undefined
+      const notes = []
+      if (autoEngine?.failed) notes.push('KataGo 补算失败：' + autoEngine.failed)
+      if (!pv?.length) notes.push('该局面缺少 AI 候选，不能据此判断最佳着法。')
+      if (mode === 'replace' && stats.winrateLoss === undefined && stats.scoreLoss === undefined) {
+        notes.push('没有可比较的落子前后评估，不能判断损失。')
       }
-
+      if (facts.recommended?.legal === false) notes.push('棋谱首选与盘面冲突，不能使用该推荐。')
       const value = {
-        path: displayPathOf(game),
-        moveNumber,
-        level,
-        position: fmt(move),
-        before: game.moves.slice(Math.max(0, idx - windowSize), idx).map(fmt),
+        path: displayPathOf(game), moveNumber, level, facts,
+        position: move ? fmt(move) : { number: 0, label: '初始局面' },
+        before: move ? game.moves.slice(Math.max(0, idx - windowSize), idx).map(fmt) : [],
         after: game.moves.slice(idx + 1, idx + 1 + windowSize).map(fmt),
-        // 可选字段按需添加：属性值为 undefined 的对象不是 lossless JSON，
-        // 会被工具运行时整体拒收（"value is not lossless JSON"）。
-        ...(atMove
-          ? {
-              candidatesAtMove: {
-                label: atMove.label,
-                winrateLoss: atMove.winrateLoss,
-                scoreLoss: atMove.scoreLoss,
-                pv: atMove.pv,
-              },
-            }
-          : {}),
-        ...(engineNote !== undefined ? { engineNote } : {}),
+        ...(pv?.length || stats.winrateLoss !== undefined || stats.scoreLoss !== undefined ? {
+          candidatesAtMove: {
+            label: classification, pv,
+            winrateLoss: stats.winrateLoss, scoreLoss: stats.scoreLoss,
+          },
+        } : {}),
+        ...(autoEngine ? { autoEngine } : {}),
+        ...(notes.length ? { engineNote: notes.join(' ') } : {}),
       }
-      cache.set(key, value)
+      if (!autoEngine?.failed) cache.set(key, value)
       return { ...value, cached: false }
     },
   }
@@ -778,9 +813,10 @@ function goDrawDiagram(ctx, cfg, cache, policy, diagram) {
       type: 'object',
       properties: {
         path: { type: 'string', description: 'SGF 文件路径（绝对路径，或相对当前会话工作区）' },
+        mode: { type: 'string', enum: ['next', 'replace'], description: 'next（默认）从第 N 手后续下；replace 从第 N 手前改下，传原始手数 N' },
         moveNumber: {
-          type: 'number',
-          description: '基准局面：第 N 手之后的盘面（省略＝末手；0＝开局）。想看"第 N 手改下哪"就填 N-1 或 N，取决于你要画的局面。',
+          type: 'integer',
+          description: '手数 N。改下第 N 手用 mode=replace；已有 facts.baseMove 时直接传它并用 next。',
         },
         sequence: {
           type: 'array',
@@ -854,7 +890,13 @@ function goDrawDiagram(ctx, cfg, cache, policy, diagram) {
         )
       }
       const game = await readGameFile(ctx, exec, args.path, policy(exec))
-      const move = diagramMoveOf(game, args.moveNumber)
+      if (args.mode !== undefined && !['replace', 'next'].includes(args.mode)) throw new Error('mode 必须是 replace 或 next')
+      const number = args.moveNumber ?? game.moves.length
+      const replace = args.mode === 'replace'
+      if (!Number.isInteger(number) || number < (replace ? 1 : 0) || number > game.moves.length) {
+        throw new Error('配图手数超出棋谱范围')
+      }
+      const move = diagramMoveOf(game, replace ? number - 1 : number)
       const caption = typeof args.caption === 'string' ? args.caption.trim().slice(0, 120) : ''
 
       // 形势判断：与面板**同一份引擎归属**（用户 2026-09-19 定案）——不再是启发式。
@@ -1010,14 +1052,6 @@ async function writeDiagramSvg(ctx, exec, sandboxPolicy, game, svg, paramsKey) {
     ctx.logger?.warn?.(`go-sensei：配图落盘失败：${String(error?.message ?? error)}`)
     return undefined
   }
-}
-
-/** 列标（跳过 I，与 sgf.js 的 coordLabel / client.js 的 boardLabel 同一套）。 */
-const COORD_LETTERS = 'ABCDEFGHJKLMNOPQRST'
-
-/** 盘面坐标 (x, y) -> 人类标签（如 (15,3) -> 'Q16'）：配图 URL 的 seq / marks 参数用的就是它。 */
-function coordLabelOf(p, size) {
-  return `${COORD_LETTERS.charAt(p.x)}${size - p.y}`
 }
 
 /**
@@ -1384,36 +1418,36 @@ export { buildReportSkeleton }
  *
  * 语义：
  *  - 仅在**引擎可用**（配置指定，或随包自带的 `engine/` 目录解析成功）、
- *    棋谱**完全无分析数据**、且 19 路时触发；
+ *    19 路缺少所需分析时触发。指定手可直接请求目标节点，含 turn 0；
  *  - 成功时**原地**替换 `game.moves`（换成含补算分析的副本）；
  *  - 失败**不抛错、不阻断**，返回 `{ autoEngine: { failed } }` 让调用方如实上报。
  *
  * @param {object} ctx Cordis 上下文（需可 `ctx.get('subprocess')`）
  * @param {object} cfg 已校验的插件配置
  * @param {object} game `parseGame` 返回值；成功时其 `moves` 被原地替换
- * @param {{ from?: number, to?: number, signal?: AbortSignal }} [opts]
+ * @param {{ from?: number, to?: number, targeted?: boolean, needTerritory?: boolean, signal?: AbortSignal }} [opts]
  * @returns {Promise<{ autoEngine: object | undefined }>}
  *   `autoEngine` = `{from,to,moves,seconds,engine,model}`（成功）或 `{failed}`（失败）；未触发时为 undefined
  */
 export async function autoComputeIfNeeded(ctx, cfg, game, opts = {}) {
   const engine = resolveEngine(cfg)
-  // 判据是「有没有可用的逐手胜率」，不是「有没有 analysis 对象」：只写了一般注释
-  // 的棋谱也会产出 analysis，若按后者判定就会既跳过补算、又算不出问题手。
-  const noAnalysisData = !hasWinrateData(game)
-  // 「形势判断」要逐手归属图：老副本有 WV/DM/LZ、却没有 TP[]，同样得再跑一次引擎
-  // （用户 2026-09-19 明确要求）。判据用 hasTerritoryData —— 能力判据，不是结构判据。
-  const needTerritory = opts.needTerritory === true && !hasTerritoryData(game)
-  if (!engine.available || (!noAnalysisData && !needTerritory) || game.info.size !== 19) {
-    return { autoEngine: undefined }
-  }
-  // 同一份棋谱只补算一次：模型刚算完、面板再打开同一盘棋（或反复开关棋盘）时
-  // 直接复用内存结果，不再让用户等第二次几十秒的引擎时间。指纹覆盖手顺与规则参数，
-  // 注释变化（写回讲解）不影响命中 —— 那正是最常发生的"同一盘棋再看一遍"。
-  const memoKey = `${gameFingerprint(game)}|${cfg.maxVisits}`
+  const first = Math.trunc(opts.from ?? 1)
+  // 问题手的损失和候选依赖前一节点。区间从 N 开始时一起补算 N-1。
+  const from = opts.targeted ? Math.max(0, first) : Math.max(1, first - 1)
+  const to = Math.min(game.moves.length, Math.trunc(opts.to ?? game.moves.length))
+  if (!engine.available || game.info.size !== 19 || from > to) return { autoEngine: undefined }
+  const range = { moves: game.moves.slice(Math.max(0, first - 2), to) }
+  const needTerritory = opts.needTerritory === true && !hasTerritoryData(range)
+  if (!opts.targeted && hasWinrateData(range) && !needTerritory) return { autoEngine: undefined }
+
+  // 只复用同一引擎、同一分析区间的数据。候选、胜率、归属图都属于具体节点。
+  const memoKey = JSON.stringify([gameFingerprint(game), engine.kataGoPath, engine.configPath,
+    engine.modelPath, cfg.maxVisits, from, to])
   const memo = ANALYSIS_CACHE.get(memoKey)
   if (memo !== undefined) {
     const merged = mergeCachedAnalysis(game, memo.byMove)
-    if (merged > 0) {
+    if (memo.initial) game.initial = memo.initial
+    if (merged > 0 || memo.initial) {
       return {
         autoEngine: {
           from: memo.from,
@@ -1428,9 +1462,6 @@ export async function autoComputeIfNeeded(ctx, cfg, game, opts = {}) {
       }
     }
   }
-  const totalMoves = game.moves.length
-  const from = Math.max(1, Math.trunc(opts.from ?? 1))
-  const to = Math.min(totalMoves, Math.trunc(opts.to ?? totalMoves))
   try {
     const { runKataAnalyze } = await import('./engine.js')
     const subprocess = ctx.get('subprocess')
@@ -1448,7 +1479,12 @@ export async function autoComputeIfNeeded(ctx, cfg, game, opts = {}) {
       signal: opts.signal,
     })
     if (result.merge === undefined) return { autoEngine: undefined }
+    const byMove = result.merge.moves
+      .filter((m, i) => m.analysis !== game.moves[i].analysis)
+      .map(m => ({ number: m.number, analysis: m.analysis, ownership: m.ownership }))
+    if (!byMove.length && !result.merge.initial) return { autoEngine: { failed: '引擎没有返回请求节点的数据' } }
     game.moves = result.merge.moves
+    if (result.merge.initial) game.initial = result.merge.initial
     const autoEngine = {
       from,
       to,
@@ -1463,14 +1499,7 @@ export async function autoComputeIfNeeded(ctx, cfg, game, opts = {}) {
       // 只存**分析字段**，不存整份 moves：缓存是"上一版文件"的快照，
       // 而指纹不覆盖 C[] 注释 —— 直接用缓存覆盖 moves 会把刚写回的讲解抹掉
       // （真机踩过：注释写回后，面板的 comments 恒为空）。
-      byMove: game.moves
-        .map((m) => ({
-          number: m.number,
-          analysis: m.analysis,
-          // 归属图也一并缓存：命中缓存时不必为了「形势判断」再跑一次引擎
-          ...(m.ownership !== undefined ? { ownership: m.ownership } : {}),
-        }))
-        .filter((entry) => entry.analysis !== undefined),
+      byMove, initial: result.merge.initial,
       from,
       to,
       moveCount: result.moves,
@@ -1592,7 +1621,13 @@ export function mergeCachedAnalysis(game, byMove) {
     if (entry === undefined) continue
     // 先摊开新解析出的自有字段（comment 等），再盖上缓存的分析字段
     const own = move.analysis === undefined || move.analysis === null ? {} : move.analysis
-    move.analysis = { ...own, ...entry.analysis }
+    // 引擎返回整份 LZ 时，旧 WV/DM 的优先级更高，留下它们会让同一查询冷、热缓存不一致。
+    if (entry.analysis?.lz) {
+      const { winrateWhite, scoreLeadBlack, commentAnalysis, ...rest } = own
+      move.analysis = { ...rest, ...entry.analysis }
+    } else {
+      move.analysis = { ...own, ...entry.analysis }
+    }
     // 归属图也在缓存里（形势判断要用），一并并回
     if (entry.ownership !== undefined) move.ownership = entry.ownership
     merged += 1

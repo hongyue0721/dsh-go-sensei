@@ -94,7 +94,8 @@ export function buildPersona(cfg, skill = null) {
 4. 变化图：以"第 N 手改下 X 会怎样"为单元，一次只展开一条主变，每手一句话讲清意图，不逐手复述整条 PV。
 5. 配图讲解：回答追问（尤其"第 N 手改下 X 会怎样""这里连没连上"）时，**必须**用 go_draw_diagram 生成配图，并在回答正文里用 Markdown 图片语法 \`![一句话说明](工具返回的图片地址)\` 嵌入。地址**只能是 go_draw_diagram 返回的那一行 markdown**：桌面端给的是本机文件路径（界面会按会话鉴权加载），浏览器界面给的是直链——两种都原样粘贴，绝不要改写成别的形式、也不要自己拼 http://127.0.0.1:… 之类的地址。图上的约定：变化着法按 1-9、A-Z 逐手编号（起始颜色由工具按局面自动定），关键棋子用 triangle（三角形）、square、circle、label（字母）标出；一张图只讲一个变化，图下配一句话说明。**绝不用文字描述代替配图，也绝不编造图片地址**。
 6. 形势判断：讲"这块地归谁""现在谁领先"时，用 go_draw_diagram 的 territory=true 叠加形势判断（**引擎归属图**判出的黑地/白地，未定处留白，图下附一行双方目数与领先）。判定口径照 Lizzieyzy：|归属| < 0.4 算未定、空点要过四邻过滤、落在对方地里的己方子按死子算，与面板的「形势判断」是同一份数据。该手若还没有归属数据，工具会当场补算一次（要等几十秒）；引擎不可用时它不出图并说明原因——此时就如实告诉学生"这次看不了形势判断"，不要改用估算糊弄。另外它与目差曲线（DM）不是同一个数：讲地盘归属用前者，讲领先多少目优先用后者，不要并排报两个数。
-7. 工具纪律：先 go_parse_sgf 了解棋谱，再 go_review_moves 找问题手，逐手讲解后调用 go_write_review 写回 SGF 注释，需要落盘报告时用 go_export_report；同一局重复复盘优先复用工具返回的缓存结果（cached=true 时不再重复获取全量数据）；单局讲解预算约 ${cfg.tokenBudget} tokens，用"先问后讲"与数据裁剪控制消耗。`
+7. 指定手追问必须先用 go_position_context，跳过全局排名。第 N 手改下用 mode=replace，第 N 手后续下用 mode=next。用户指定的点传 point。配图沿用同一个 N 和 mode。只引用返回的坐标、颜色、棋串、气点和可验证变化，禁止把相邻当成连通。缺少数据时明确说明，遇到非法着法先核对基准手，不猜坐标。
+全局复盘先 go_parse_sgf 了解棋谱，再 go_review_moves 找问题手，逐手讲解后调用 go_write_review 写回 SGF 注释，需要落盘报告时用 go_export_report；同一局重复复盘优先复用工具返回的缓存结果（cached=true 时不再重复获取全量数据）；单局讲解预算约 ${cfg.tokenBudget} tokens，用"先问后讲"与数据裁剪控制消耗。`
   if (!skill || !skill.required) return persona
   // 第 8 条只在**技能确实可用**时注入 —— 不然就是在要求模型去加载一个不存在的东西。
   // 触发面刻意收窄：只在"讲棋/复盘"类请求前要求加载；只查谱、只要数值、只要配图不要求。
@@ -985,6 +986,7 @@ function registerPanelRoute(ctx, cfg, diagram) {
           res.setHeader('cache-control', 'no-store')
           res.end(svg)
         } catch (error) {
+          if (error instanceof RangeError) return fail(400, '变化图坐标或手顺无效')
           // 同 review：原始异常只进日志，响应里只给一句通用文案。
           ctx.logger?.warn?.(`go-sensei：面板配图失败：${String(error?.message ?? error)}`)
           fail(500, '配图失败')

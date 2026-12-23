@@ -11,7 +11,8 @@
 // 纯计算：只读入已解析的棋谱与参数 token，不读盘、不依赖 ctx，便于直接单测。
 
 import { compactBoard } from './sgf.js'
-import { buildGrid, parseSequence, parseMarks, renderBoardSvg } from './diagram.js'
+import { asGrid, boardAt, playerAt, validateSequence } from './board.js'
+import { parseSequence, parseMarks, renderBoardSvg } from './diagram.js'
 
 /** 图注长度上限（与路由、工具两侧的既有口径一致）。 */
 const CAPTION_MAX = 120
@@ -56,11 +57,12 @@ export function buildDiagramSpec(input) {
   const board = compactBoard(game)
   const move = diagramMoveOf(game, input?.move)
 
-  const grid = buildGrid(board, move)
-  // 第 move 手之后的盘面轮到那一手的对手（move=0 时黑先）。这一行是"图上的编号
-  // 颜色对不对"的唯一判据，路由与工具都只走这里。
-  const firstColor = move === 0 ? 'B' : board.moves[move - 1]?.c === 'B' ? 'W' : 'B'
+  const state = boardAt(board, move)
+  const grid = asGrid(state)
+  const firstColor = playerAt(board, move)
   const sequence = parseSequence(input?.seqTokens ?? [], size, firstColor)
+  if (sequence.skipped.length) throw new RangeError('无法解析变化坐标：' + sequence.skipped.join('、'))
+  validateSequence(state, firstColor, sequence.points)
   const marks = parseMarks(input?.markTokens ?? [], size)
   const lastMove = move > 0 && board.moves[move - 1].x >= 0 ? board.moves[move - 1] : null
 

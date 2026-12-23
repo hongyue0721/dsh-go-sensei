@@ -1,3 +1,4 @@
+import { COLUMNS, pointLabel } from './board.js'
 // src/sgf.js — SGF 数据层
 //
 // 职责：
@@ -71,13 +72,11 @@ export function coordLabel(coord, size = 19) {
   const x = SGF_ALPHABET.indexOf(coord[0])
   const y = SGF_ALPHABET.indexOf(coord[1])
   if (x < 0 || y < 0 || x >= size || y >= size) return { label: coord, pass: false, x, y }
-  const col = String.fromCharCode(65 + (x >= 8 ? x + 1 : x)) // 跳过 I
-  const row = size - y
-  return { label: `${col}${row}`, pass: false, x, y }
+  return { label: pointLabel({ x, y }, size), pass: false, x, y }
 }
 
 // 分析数据里的候选点坐标为「字母+行号」（如 R16、Q4），行号自下往上。
-const KATA_COLUMNS = 'ABCDEFGHJKLMNOPQRSTUVWXYZ'
+const KATA_COLUMNS = COLUMNS
 
 /**
  * KataGo 风格坐标（如 'R16'）转标签与索引。
@@ -130,6 +129,7 @@ export function compactBoard(game) {
     size,
     komi: game?.info?.komi ?? 0,
     handicap: game?.info?.handicap ?? 0,
+    ...(game?.info?.initialPlayer ? { initialPlayer: game.info.initialPlayer } : {}),
     moves: (game?.moves ?? []).map((m) => {
       const p = m.pass ? null : point(m.coord)
       return p === null ? { c: m.color, x: -1, y: -1 } : { c: m.color, x: p[0], y: p[1] }
@@ -469,6 +469,7 @@ export function parseGame(text) {
     size: clampBoardSize(num(rootData.SZ?.[0]) ?? 19),
     komi,
     handicap: num(rootData.HA?.[0]) ?? 0,
+    ...(['B', 'W'].includes(rootData.PL?.[0]) ? { initialPlayer: rootData.PL[0] } : {}),
     result: str(rootData.RE?.[0]),
     date: str(rootData.DT?.[0]),
     gameName: repairMojibakeField(str(rootData.GN?.[0])),

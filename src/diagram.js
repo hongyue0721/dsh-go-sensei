@@ -1,3 +1,4 @@
+import { asGrid, boardAt, boardFromGrid, COLUMNS } from './board.js'
 // src/diagram.js — 讲解配图（变化图 / 重点棋子标注）的 SVG 渲染
 //
 // 为什么要有它：课堂上一个变化图说十句话。用户 2026-09-14 的要求是
@@ -16,7 +17,7 @@
 import { estimateTerritory } from './territory.js'
 
 /** 列标（跳过 I，与 sgf.js 的 coordLabel 一致）。 */
-export const COLS = 'ABCDEFGHJKLMNOPQRST'
+export const COLS = COLUMNS.slice(0, 19)
 
 /** SVG 视口是 100x100 的无量纲坐标，实际像素尺寸由 width/height 属性给。 */
 const VIEW = 100
@@ -87,86 +88,22 @@ export function emptyGrid(size) {
  * 与 client.js 的同名逻辑保持一致：配图上「连没连上、几口气」必须画得对。
  */
 export function groupAt(grid, size, x, y) {
-  const color = grid[y * size + x]
-  if (color === 0) return null
-  const stones = []
-  let libs = 0
-  const seen = {}
-  const stack = [[x, y]]
-  seen[y * size + x] = true
-  while (stack.length > 0) {
-    const p = stack.pop()
-    stones.push(p)
-    const nb = [[p[0] + 1, p[1]], [p[0] - 1, p[1]], [p[0], p[1] + 1], [p[0], p[1] - 1]]
-    for (const n of nb) {
-      const nx = n[0]
-      const ny = n[1]
-      if (nx < 0 || ny < 0 || nx >= size || ny >= size) continue
-      const key = ny * size + nx
-      if (seen[key] === true) continue
-      seen[key] = true
-      const v = grid[key]
-      if (v === 0) libs += 1
-      else if (v === color) stack.push([nx, ny])
-    }
-  }
-  return { stones, libs }
+  const board = boardFromGrid(grid, size)
+  const v = [x, y]
+  if (!board.get(v)) return null
+  return { stones: board.getChain(v), libs: board.getLiberties(v).length }
 }
 
-/** 落子并提掉无气的对方棋串；返回被提子数。盘外坐标直接忽略（不写数组）。 */
 export function playStone(grid, size, x, y, color) {
-  // 越界守卫：畸形棋谱的坐标（如 19 路上的 B[zz]）不该把 grid 撑成稀疏数组——
-  // 那会让后续按 grid.length 的渲染多画一堆格子（2026-09 复审）。
   if (!Number.isInteger(x) || !Number.isInteger(y) || x < 0 || y < 0 || x >= size || y >= size) return 0
-  grid[y * size + x] = color
-  const opp = color === 1 ? 2 : 1
-  let captured = 0
-  const nb = [[x + 1, y], [x - 1, y], [x, y + 1], [x, y - 1]]
-  for (const n of nb) {
-    const nx = n[0]
-    const ny = n[1]
-    if (nx < 0 || ny < 0 || nx >= size || ny >= size) continue
-    if (grid[ny * size + nx] !== opp) continue
-    const g = groupAt(grid, size, nx, ny)
-    if (g !== null && g.libs === 0) {
-      for (const s of g.stones) {
-        grid[s[1] * size + s[0]] = 0
-        captured += 1
-      }
-    }
-  }
-  const own = groupAt(grid, size, x, y)
-  if (own !== null && own.libs === 0) {
-    for (const s of own.stones) grid[s[1] * size + s[0]] = 0
-  }
-  return captured
+  const stone = color === 1 ? 1 : -1
+  const after = boardFromGrid(grid, size).makeMove(stone, [x, y])
+  asGrid(after, grid)
+  return after.getCaptures(stone)
 }
 
-/**
- * 摆出「前 upto 手」的局面（含 AB/AW 摆子）。
- * @param {{size: number, moves: object[], setup?: object}} board compactBoard 的产物
- * @param {number} upto 显示到第几手（0 = 开局）
- * @returns {number[]} 盘面网格（0 空 / 1 黑 / 2 白，下标 = y * size + x）
- */
 export function buildGrid(board, upto) {
-  const size = safeSize(board.size)
-  const moves = board.moves || []
-  const limit = Math.max(0, Math.min(Math.trunc(upto) || 0, moves.length))
-  const grid = emptyGrid(size)
-  const setup = board.setup || {}
-  const inBoard = (p) => Array.isArray(p) && Number.isInteger(p[0]) && Number.isInteger(p[1])
-    && p[0] >= 0 && p[1] >= 0 && p[0] < size && p[1] < size
-  // 摆子坐标同样要挡盘外：越界下标会把 grid 撑成稀疏数组（sgf.js 的 extractSetup
-  // 已过滤一次，这里是第二道 —— buildGrid 也被别处直接调用）（2026-09 复审）
-  for (const p of setup.black || []) if (inBoard(p)) grid[p[1] * size + p[0]] = 1
-  for (const p of setup.white || []) if (inBoard(p)) grid[p[1] * size + p[0]] = 2
-  for (let i = 0; i < limit; i++) {
-    const m = moves[i]
-    // 越界坐标不是合法着法（coordLabel 对盘外坐标会原样返回 x/y），跳过
-    if (m.x < 0 || m.y < 0 || m.x >= size || m.y >= size) continue
-    playStone(grid, size, m.x, m.y, m.c === 'B' ? 1 : 2)
-  }
-  return grid
+  return asGrid(boardAt({ ...board, size: safeSize(board.size) }, upto))
 }
 
 /** 星位（19/13/9 路常用坐标，其余路数不画）。 */

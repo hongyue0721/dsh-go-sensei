@@ -196,7 +196,7 @@ const KATAGO_PATH = process.env.KATAGO_PATH
 const bundled = resolveEngine({ engineDir: join(PACKAGE_DIR, 'engine') })
 const realKataGo = KATAGO_PATH ?? bundled.kataGoPath
 const realConfig = bundled.configPath
-const realModel = bundled.modelPath
+const realModel = process.env.KATAGO_MODEL ?? bundled.modelPath
 
 function spawnSyncAdapter(exe, config, model) {
   return (spec) => {
